@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tdsql-readonly-mcp": {
+      "command": "python3",
+      "args": [
+        "scripts/tdsql_mcp.py"
+      ]
+    }
+  }
+}
