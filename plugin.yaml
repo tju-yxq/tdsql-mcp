@@ -1,7 +1,7 @@
 name: tdsql-readonly-mcp
-version: 1.0.0
-display_name: TDSQL 与 MySQL 只读审计连接器
-description: 版本 v1.0.0｜运行依赖：python3 指令（Python >= 3.10，纯 Python 标准库实现，启动与离线审计不依赖任何外部软件或第三方 pip 包；若环境已安装 pymysql 将自动优先使用以支持 TLS）。面向腾讯云 TDSQL / TDSQL-C（MySQL 协议兼容）的通用只读查询与 SQL 安全审计 stdio MCP 连接器，通过环境变量参数化连接，内置只读 SQL 护栏、LIMIT 封顶、超时保护与敏感列自动脱敏。
+version: 1.1.0
+display_name: TDSQL 与 MySQL 受控读写与审计连接器
+description: 版本 v1.1.0｜运行依赖：python3 指令（Python >= 3.10，纯 Python 标准库实现，启动与离线审计不依赖任何外部软件或第三方 pip 包；若环境已安装 pymysql 将自动优先使用以支持 TLS）。面向腾讯云 TDSQL / TDSQL-C（MySQL 协议兼容）的通用受控读写与 SQL 安全审计 stdio MCP 连接器：默认安全只读，支持通过 TDSQL_ALLOW_WRITE=true / TDSQL_ALLOW_DDL=true 开启参数化写入、dry_run 预演与受控建表改表，强制校验 WHERE 条件与敏感列脱敏。
 runtime:
   type: agent-mcp
 metadata:
@@ -9,7 +9,7 @@ metadata:
   tags:
   - TDSQL
   - MySQL
-  - 数据库审计
-  - 只读查询
+  - 数据库读写
+  - SQL审计
   - MCP连接器
   - AutoVulMine

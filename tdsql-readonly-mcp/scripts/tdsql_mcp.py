@@ -26,11 +26,28 @@ import time
 from typing import Any
 
 SERVER_NAME = "tdsql-readonly-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,63}$")
 _ALLOWED_FIRST_TOKENS = frozenset({"SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"})
+_ALLOWED_WRITE_TOKENS = frozenset({"INSERT", "UPDATE", "DELETE", "REPLACE"})
+_ALLOWED_DDL_TOKENS = frozenset({"CREATE", "ALTER"})
+_ALWAYS_FORBIDDEN_KEYWORDS = frozenset(
+    {
+        "DROP",
+        "TRUNCATE",
+        "GRANT",
+        "REVOKE",
+        "LOAD",
+        "KILL",
+        "SHUTDOWN",
+        "FLUSH",
+        "RESET",
+        "PURGE",
+        "HANDLER",
+    }
+)
 _FORBIDDEN_KEYWORDS = frozenset(
     {
         "INSERT",
@@ -101,6 +118,14 @@ def _get_config(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     ).strip()
     ssl_raw = str(ov.get("ssl") if ov.get("ssl") is not None else os.environ.get("TDSQL_SSL", "false")).strip().lower()
     use_ssl = ssl_raw in {"1", "true", "yes", "on", "required"}
+    allow_write_raw = str(
+        ov.get("allow_write") if ov.get("allow_write") is not None else os.environ.get("TDSQL_ALLOW_WRITE", "false")
+    ).strip().lower()
+    allow_write = allow_write_raw in {"1", "true", "yes", "on"}
+    allow_ddl_raw = str(
+        ov.get("allow_ddl") if ov.get("allow_ddl") is not None else os.environ.get("TDSQL_ALLOW_DDL", "false")
+    ).strip().lower()
+    allow_ddl = allow_ddl_raw in {"1", "true", "yes", "on"}
     timeout_raw = ov.get("timeout") if ov.get("timeout") is not None else os.environ.get("TDSQL_TIMEOUT", str(_DEFAULT_TIMEOUT))
     try:
         timeout = max(1.0, min(60.0, float(timeout_raw)))
@@ -113,6 +138,8 @@ def _get_config(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         "password": password,
         "database": database,
         "ssl": use_ssl,
+        "allow_write": allow_write,
+        "allow_ddl": allow_ddl,
         "timeout": timeout,
     }
 
@@ -250,6 +277,70 @@ def validate_identifier(name: str, label: str = "identifier") -> tuple[str | Non
     if not isinstance(name, str) or not _IDENT_RE.match(name.strip()):
         return None, f"非法的 {label} 名称（仅允许字母、数字、下划线，长度 1-64）：{name!r}"
     return name.strip(), None
+
+
+def validate_write_sql(sql: str, allow_ddl: bool = False) -> tuple[str | None, str | None]:
+    """Validate a single guarded DML (or optional DDL) statement."""
+    if not isinstance(sql, str) or not sql.strip():
+        return None, "SQL 语句不能为空"
+    if len(sql) > 32768:
+        return None, "SQL 语句超过 32KB 上限"
+
+    sanitized, has_multi = _strip_sql_comments_and_strings(sql)
+    if has_multi:
+        return None, "安全拦截：禁止在单次写入中执行多条 SQL 语句（检测到分号分隔）"
+    if not sanitized:
+        return None, "去除注释后 SQL 为空"
+
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", sanitized)
+    if not tokens:
+        return None, "无法识别 SQL 操作动词"
+
+    first = tokens[0].upper()
+    allowed = set(_ALLOWED_WRITE_TOKENS)
+    if allow_ddl:
+        allowed |= set(_ALLOWED_DDL_TOKENS)
+    if first not in allowed:
+        return None, f"安全拦截：当前写入模式仅允许 {' / '.join(sorted(allowed))}，已拒绝 `{first}`"
+
+    upper_tokens = {t.upper() for t in tokens}
+    blocked = sorted(upper_tokens & _ALWAYS_FORBIDDEN_KEYWORDS)
+    if blocked:
+        return None, f"安全拦截：检测到禁止的高危关键字 {', '.join(blocked)}"
+
+    for pattern in _FORBIDDEN_PHRASES:
+        if pattern.search(sanitized):
+            return None, f"安全拦截：检测到高危 SQL 子句（{pattern.pattern}）"
+
+    if first in {"UPDATE", "DELETE"} and "WHERE" not in upper_tokens:
+        return None, f"安全拦截：{first} 语句必须包含 WHERE 条件，禁止无条件全表修改/删除"
+
+    return sql.strip().rstrip(";").strip(), None
+
+
+def _escape_mysql_literal(val: Any) -> str:
+    if val is None:
+        return "NULL"
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if isinstance(val, (int, float)):
+        return str(val)
+    text = str(val).replace("\\", "\\\\").replace("'", "\\'").replace("\0", "\\0").replace("\n", "\\n").replace("\r", "\\r")
+    return f"'{text}'"
+
+
+def _bind_sql_params(sql: str, params: list[Any] | None) -> tuple[str | None, str | None]:
+    if not params:
+        return sql, None
+    placeholders = sql.count("%s")
+    if placeholders != len(params):
+        return None, f"参数数量不匹配：SQL 含 {placeholders} 个 %s 占位符，但传入了 {len(params)} 个参数"
+    parts = sql.split("%s")
+    out = [parts[0]]
+    for val, tail in zip(params, parts[1:]):
+        out.append(_escape_mysql_literal(val))
+        out.append(tail)
+    return "".join(out), None
 
 
 def audit_sql_offline(sql: str) -> dict[str, Any]:
@@ -542,6 +633,21 @@ class _StdlibMySQLClient:
                 rows.append(row)
         return columns, rows
 
+    def execute(self, sql: str) -> tuple[int, int]:
+        """Execute a DML/DDL statement and return (affected_rows, last_insert_id)."""
+        assert self.sock is not None
+        _write_packet(self.sock, 0, b"\x03" + sql.encode("utf-8"))
+        _, pkt = _read_packet(self.sock)
+        if not pkt:
+            return 0, 0
+        if pkt[0] == 0xFF:
+            raise RuntimeError(_parse_err_packet(pkt))
+        if pkt[0] == 0x00:
+            affected, pos = _read_lenenc_int(pkt, 1)
+            last_id, _ = _read_lenenc_int(pkt, pos)
+            return int(affected or 0), int(last_id or 0)
+        return 0, 0
+
     def close(self) -> None:
         if self.sock is not None:
             try:
@@ -636,6 +742,80 @@ def _execute_query(
     }
 
 
+def _execute_write(
+    sql: str,
+    cfg: dict[str, Any],
+    params: list[Any] | None = None,
+) -> dict[str, Any]:
+    if not cfg["host"] or not cfg["user"]:
+        return {
+            "success": False,
+            "error": "未配置数据库连接：请设置环境变量 TDSQL_HOST 和 TDSQL_USER（及可选 TDSQL_PORT / TDSQL_PASSWORD / TDSQL_DATABASE）",
+        }
+
+    t0 = time.monotonic()
+    pymysql_mod = None
+    try:
+        import pymysql as _pymysql  # type: ignore[import-not-found]
+
+        pymysql_mod = _pymysql
+    except ImportError:
+        pymysql_mod = None
+
+    try:
+        if pymysql_mod is not None:
+            connect_kwargs: dict[str, Any] = {
+                "host": cfg["host"],
+                "port": cfg["port"],
+                "user": cfg["user"],
+                "password": cfg["password"],
+                "database": cfg["database"] or None,
+                "charset": "utf8mb4",
+                "connect_timeout": cfg["timeout"],
+                "read_timeout": cfg["timeout"],
+                "write_timeout": cfg["timeout"],
+                "autocommit": False,
+            }
+            if cfg["ssl"]:
+                connect_kwargs["ssl"] = {"ssl": {}}
+            conn = pymysql_mod.connect(**connect_kwargs)
+            try:
+                server_version = str(conn.get_server_info())
+                with conn.cursor() as cur:
+                    if params:
+                        cur.execute(sql, tuple(params))
+                    else:
+                        cur.execute(sql)
+                    affected_rows = cur.rowcount if cur.rowcount is not None else 0
+                    last_insert_id = cur.lastrowid if cur.lastrowid is not None else 0
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+            driver = "pymysql"
+        else:
+            bound_sql, bind_err = _bind_sql_params(sql, params)
+            if bind_err or bound_sql is None:
+                return {"success": False, "error": bind_err or "参数绑定失败"}
+            with _StdlibMySQLClient(cfg) as client:
+                server_version = client.server_version
+                affected_rows, last_insert_id = client.execute(bound_sql)
+            driver = "stdlib-mysql"
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": f"TDSQL 写入失败：{exc}"}
+
+    return {
+        "success": True,
+        "driver": driver,
+        "server_version": server_version,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        "affected_rows": affected_rows,
+        "last_insert_id": last_insert_id,
+    }
+
+
 # ---------------------------------------------------------------------------
 # MCP Tool Dispatch
 # ---------------------------------------------------------------------------
@@ -698,6 +878,33 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "sql": {"type": "string", "description": "SQL statement to audit offline"},
+            },
+            "required": ["sql"],
+        },
+    },
+    {
+        "name": "tdsql_execute_write",
+        "description": "Execute a guarded single DML write statement (INSERT/UPDATE/DELETE/REPLACE) with parameterized binding (%s), mandatory WHERE on UPDATE/DELETE, and optional dry_run preview. Requires TDSQL_ALLOW_WRITE=true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sql": {"type": "string", "description": "Single INSERT/UPDATE/DELETE/REPLACE statement (use %s placeholders for parameters)"},
+                "params": {"type": "array", "description": "Optional positional parameter list bound to %s placeholders"},
+                "database": {"type": "string", "description": "Optional database name"},
+                "dry_run": {"type": "boolean", "description": "When true, validate SQL and preview without modifying data (default false)"},
+            },
+            "required": ["sql"],
+        },
+    },
+    {
+        "name": "tdsql_execute_ddl",
+        "description": "Execute a guarded schema DDL statement (CREATE TABLE/INDEX or ALTER TABLE). Blocks DROP/TRUNCATE/GRANT. Requires TDSQL_ALLOW_DDL=true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sql": {"type": "string", "description": "Single CREATE/ALTER DDL statement"},
+                "database": {"type": "string", "description": "Optional database name"},
+                "dry_run": {"type": "boolean", "description": "When true, validate SQL without applying schema change (default false)"},
             },
             "required": ["sql"],
         },
@@ -786,6 +993,56 @@ def call_tool(name: str, arguments: dict[str, Any], cfg_override: dict[str, Any]
         if err or safe_sql is None:
             return {"success": False, "error": err or "SQL 校验失败"}
         res = _execute_query(safe_sql, cfg, max_rows=max_rows)
+        if res["success"]:
+            res["executed_sql"] = safe_sql
+        return res
+
+    if name == "tdsql_execute_write":
+        if not cfg["allow_write"]:
+            return {
+                "success": False,
+                "error": "写入未启用：当前为默认只读安全模式，请设置环境变量 TDSQL_ALLOW_WRITE=true 后再执行写入操作",
+            }
+        safe_sql, err = validate_write_sql(str(args.get("sql") or ""), allow_ddl=False)
+        if err or safe_sql is None:
+            return {"success": False, "error": err or "写入 SQL 校验失败"}
+        params = args.get("params")
+        if params is not None and not isinstance(params, list):
+            return {"success": False, "error": "params 必须是 JSON 数组"}
+        if params:
+            _, bind_err = _bind_sql_params(safe_sql, params)
+            if bind_err:
+                return {"success": False, "error": bind_err}
+        if bool(args.get("dry_run", False)):
+            return {
+                "success": True,
+                "dry_run": True,
+                "validated_sql": safe_sql,
+                "param_count": len(params) if params else 0,
+                "message": "Dry-run 校验通过（未实际修改数据库）",
+            }
+        res = _execute_write(safe_sql, cfg, params=params)
+        if res["success"]:
+            res["executed_sql"] = safe_sql
+        return res
+
+    if name == "tdsql_execute_ddl":
+        if not cfg["allow_ddl"]:
+            return {
+                "success": False,
+                "error": "DDL 未启用：请设置环境变量 TDSQL_ALLOW_DDL=true 后再执行受控建表/改表操作",
+            }
+        safe_sql, err = validate_write_sql(str(args.get("sql") or ""), allow_ddl=True)
+        if err or safe_sql is None:
+            return {"success": False, "error": err or "DDL SQL 校验失败"}
+        if bool(args.get("dry_run", False)):
+            return {
+                "success": True,
+                "dry_run": True,
+                "validated_sql": safe_sql,
+                "message": "Dry-run 校验通过（未实际变更表结构）",
+            }
+        res = _execute_write(safe_sql, cfg)
         if res["success"]:
             res["executed_sql"] = safe_sql
         return res
@@ -910,8 +1167,12 @@ def _run_mock_mysql_server(stop_event: threading.Event, ready_port: list[int]) -
                     if cmd_pkt[0] == 0x03:
                         try:
                             q_text = cmd_pkt[1:].decode("utf-8", errors="replace").strip().upper()
-                            if q_text.startswith("SET "):
+                            if q_text.startswith(("SET ", "COMMIT", "ROLLBACK")):
                                 _write_packet(conn, 1, b"\x00\x00\x00\x02\x00\x00\x00")
+                                continue
+                            if q_text.startswith(("INSERT ", "UPDATE ", "DELETE ", "REPLACE ", "CREATE ", "ALTER ")):
+                                # OK packet: header=0x00, affected_rows=1, last_insert_id=42
+                                _write_packet(conn, 1, b"\x00\x01\x2a\x02\x00\x00\x00")
                                 continue
                             # Return a 2-column result set with a sensitive column to verify masking
                             _write_packet(conn, 1, b"\x02")
@@ -940,7 +1201,7 @@ def _run_self_test() -> int:
     init_resp = _handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init_resp and init_resp["result"]["serverInfo"]["name"] == SERVER_NAME
     list_resp = _handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-    assert list_resp and len(list_resp["result"]["tools"]) == 6
+    assert list_resp and len(list_resp["result"]["tools"]) == 8
 
     # 2. Read-only SQL guardrails
     ok_sql, err = validate_readonly_sql("SELECT id, title FROM vulns")
@@ -989,11 +1250,42 @@ def _run_self_test() -> int:
         )
         assert q_res["success"] is True
         assert q_res["rows"][0]["api_key"] == "***"
+
+        # 5. Guarded write checks: blocked by default, dry_run, missing WHERE rejected, parameterized INSERT ok
+        blocked_write = call_tool(
+            "tdsql_execute_write",
+            {"sql": "INSERT INTO items(name) VALUES (%s)", "params": ["demo"]},
+            cfg_override=cfg,
+        )
+        assert blocked_write["success"] is False
+
+        cfg_w = dict(cfg)
+        cfg_w["allow_write"] = True
+        no_where = call_tool("tdsql_execute_write", {"sql": "DELETE FROM items"}, cfg_override=cfg_w)
+        assert no_where["success"] is False
+
+        dry = call_tool(
+            "tdsql_execute_write",
+            {"sql": "UPDATE items SET name = %s WHERE id = %s", "params": ["v2", 1], "dry_run": True},
+            cfg_override=cfg_w,
+        )
+        assert dry["success"] is True and dry["dry_run"] is True
+
+        with _StdlibMySQLClient(cfg_w) as client:
+            aff, lid = client.execute("INSERT INTO items(name) VALUES ('demo')")
+            assert aff == 1 and lid == 42
+
+        w_res = call_tool(
+            "tdsql_execute_write",
+            {"sql": "INSERT INTO items(name) VALUES (%s)", "params": ["demo"]},
+            cfg_override=cfg_w,
+        )
+        assert w_res["success"] is True and w_res["affected_rows"] == 1 and w_res["last_insert_id"] == 42
     finally:
         stop_event.set()
         t.join(timeout=2.0)
 
-    print("SELF_TEST_PASSED: tdsql-readonly-mcp 6 tools + readonly guard + stdlib MySQL wire protocol + masking verified.")
+    print("SELF_TEST_PASSED: tdsql-readonly-mcp 8 tools + readonly/write guards + stdlib MySQL wire protocol + masking verified.")
     return 0
 
 
