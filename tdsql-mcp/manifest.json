@@ -2,8 +2,8 @@
   "package_type": "mcp",
   "version": "1.1.0",
   "description": "版本 v1.1.0｜依赖指令：python3（Python >= 3.10，纯标准库实现，启动与离线审计不依赖外部软件或第三方包）。腾讯云 TDSQL / TDSQL-C 通用受控读写与 SQL 安全审计 stdio MCP 连接器（默认只读，环境变量开启参数化写入与受控 DDL）。",
-  "id": "tdsql-readonly-mcp",
-  "name": "tdsql-readonly-mcp",
+  "id": "tdsql-mcp",
+  "name": "tdsql-mcp",
   "integration": {
     "type": "stdio-mcp",
     "file": "mcp.json"

@@ -1,4 +1,4 @@
-# TDSQL 与 MySQL 受控读写与审计连接器（`tdsql-readonly-mcp` `v1.1.0`）
+# TDSQL 与 MySQL 受控读写与审计连接器（`tdsql-mcp` `v1.1.0`）
 
 面向 **腾讯云 TDSQL / TDSQL-C**（兼容 MySQL 协议）的通用受控读写与 SQL 安全审计 MCP 连接器（stdio JSON-RPC 2.0）。
 

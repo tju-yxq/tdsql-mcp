@@ -1,4 +1,4 @@
-# `tdsql-readonly-mcp` (`v1.1.0`)
+# `tdsql-mcp` (`v1.1.0`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -46,7 +46,7 @@ export TDSQL_ALLOW_DDL="false"    # 如需建表/改表设为 true（默认 fals
 ## 本地验证
 
 ```bash
-python3 tdsql-readonly-mcp/scripts/tdsql_mcp.py --self-test
+python3 tdsql-mcp/scripts/tdsql_mcp.py --self-test
 ```
 
 ## 许可证

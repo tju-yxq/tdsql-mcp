@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tdsql-readonly-mcp — Zero-dependency MCP stdio server for Tencent Cloud TDSQL / TDSQL-C (MySQL protocol).
+"""tdsql-mcp — Zero-dependency MCP stdio server for Tencent Cloud TDSQL / TDSQL-C (MySQL protocol).
 
 - Zero third-party dependencies required to start or run offline SQL auditing & loopback self-tests.
 - Uses ``pymysql`` when installed (full TLS / caching_sha2_password support), and includes a built-in
@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Any
 
-SERVER_NAME = "tdsql-readonly-mcp"
+SERVER_NAME = "tdsql-mcp"
 SERVER_VERSION = "1.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -1285,7 +1285,7 @@ def _run_self_test() -> int:
         stop_event.set()
         t.join(timeout=2.0)
 
-    print("SELF_TEST_PASSED: tdsql-readonly-mcp 8 tools + readonly/write guards + stdlib MySQL wire protocol + masking verified.")
+    print("SELF_TEST_PASSED: tdsql-mcp 8 tools + readonly/write guards + stdlib MySQL wire protocol + masking verified.")
     return 0
 
 
